@@ -38,6 +38,49 @@ function assertAssignee(report, userId) {
   }
 }
 
+
+// ══════════════════════════════════════════════════════════════════════════════
+// SHARED HELPER — builds a dueDate range filter from query params.
+//
+// ?period=weekly                 → last 7 days up to now
+// ?period=monthly                → last 30 days up to now
+// ?period=custom&startDate=...&endDate=...  → explicit ISO range (endDate is
+//                                             inclusive, so +1 day applied)
+// No period param → no date filter (return all sheets)
+// ══════════════════════════════════════════════════════════════════════════════
+function _buildDueDateFilter(query) {
+  const { period, startDate, endDate } = query;
+  if (!period) return {};
+
+  const now = new Date();
+
+  if (period === 'weekly') {
+    const from = new Date(now);
+    from.setDate(from.getDate() - 7);
+    return { dueDate: { $gte: from, $lte: now } };
+  }
+
+  if (period === 'monthly') {
+    const from = new Date(now);
+    from.setDate(from.getDate() - 30);
+    return { dueDate: { $gte: from, $lte: now } };
+  }
+
+  if (period === 'custom') {
+    if (!startDate || !endDate) return {};   // caller omitted dates — ignore filter
+    const from = new Date(startDate);
+    const to   = new Date(endDate);
+    to.setDate(to.getDate() + 1);           // make endDate inclusive
+    if (isNaN(from) || isNaN(to)) return {};
+    return { dueDate: { $gte: from, $lt: to } };
+  }
+
+    // if no recognized period, default to last 30 days (same as monthly);
+    const from = new Date(now);
+    from.setDate(from.getDate() - 30);
+    return { dueDate: { $gte: from, $lte: now } };
+}
+
 function assertParticipant(report, userId) {
   const uid = userId.toString();
   if (
@@ -195,7 +238,10 @@ if (creatorId !== report.assignedTo.toString()) {
   }
 };
 
+// ── ACTIVE LIST (replaces existing listRowReports) ─────────────────────────
 // GET /api/row-reports
+// Returns only active + paused workflows. Cancelled and completed are
+// excluded here and served by /deactivated instead.
 exports.listRowReports = async (req, res) => {
   try {
     const {
@@ -203,20 +249,22 @@ exports.listRowReports = async (req, res) => {
       submissionId,
       assignedTo,
       createdBy,
-      status,
       businessProfileId,
     } = req.query;
 
-    const filter = {};
+    const filter = {
+      status: { $in: ['active', 'paused'] },   // ← key change
+    };
+
     if (rowId)             filter.rowId             = rowId;
     if (submissionId)      filter.submissionId      = submissionId;
     if (assignedTo)        filter.assignedTo        = assignedTo;
     if (createdBy)         filter.createdBy         = createdBy;
-    if (status)            filter.status            = status;
     if (businessProfileId) filter.businessProfileId = businessProfileId;
 
-    const hasFilter = Object.keys(filter).length > 0;
-    if (!hasFilter) {
+    // Fall back to "my reports" when no ownership filter is given
+    const hasOwnerFilter = assignedTo || createdBy;
+    if (!hasOwnerFilter) {
       filter.$or = [
         { createdBy:  req.user.userId },
         { assignedTo: req.user.userId },
@@ -227,14 +275,57 @@ exports.listRowReports = async (req, res) => {
       .sort({ createdAt: -1 })
       .lean();
 
-      console.log('returned rowReports:', rowReports.map(r => ({ id: r._id.toString(), status: r.status })));
-
     return res.json({ rowReports });
   } catch (err) {
     console.error('listRowReports:', err);
     return res.status(500).json({ message: err.message });
   }
 };
+
+
+// ── DEACTIVATED LIST (new) ──────────────────────────────────────────────────
+// GET /api/row-reports/deactivated
+// Returns only cancelled + completed workflows for the current user.
+// Accepts the same ownership query params as listRowReports.
+exports.listDeactivatedRowReports = async (req, res) => {
+  try {
+    const {
+      rowId,
+      submissionId,
+      assignedTo,
+      createdBy,
+      businessProfileId,
+    } = req.query;
+
+    const filter = {
+      status: { $in: ['cancelled', 'completed'] },
+    };
+
+    if (rowId)             filter.rowId             = rowId;
+    if (submissionId)      filter.submissionId      = submissionId;
+    if (assignedTo)        filter.assignedTo        = assignedTo;
+    if (createdBy)         filter.createdBy         = createdBy;
+    if (businessProfileId) filter.businessProfileId = businessProfileId;
+
+    const hasOwnerFilter = assignedTo || createdBy;
+    if (!hasOwnerFilter) {
+      filter.$or = [
+        { createdBy:  req.user.userId },
+        { assignedTo: req.user.userId },
+      ];
+    }
+
+    const rowReports = await RowReport.find(filter)
+      .sort({ updatedAt: -1 })   // most recently closed first
+      .lean();
+
+    return res.json({ rowReports });
+  } catch (err) {
+    console.error('listDeactivatedRowReports:', err);
+    return res.status(500).json({ message: err.message });
+  }
+};
+
 
 // GET /api/row-reports/:id
 exports.getRowReport = async (req, res) => {
@@ -387,22 +478,35 @@ exports.bulkSubmitSheets = async (req, res) => {
 };
 
 
-// GET /api/row-reports/sheets/bulk?reportIds=id1,id2,...
+// ── listSheetsBulk (replaces existing) ─────────────────────────────────────
+// POST /api/row-reports/sheets/bulk
+// Body: { reportIds: string[], period?: 'weekly'|'monthly'|'custom',
+//         startDate?: string, endDate?: string }
 exports.listSheetsBulk = async (req, res) => {
-  const ids = req.query.reportIds?.split(',').filter(Boolean) ?? [];
-  if (!ids.length) return res.json({ sheetsByReport: {} });
+  try {
+    const ids = (req.body.reportIds ?? []).filter(Boolean);
+    if (!ids.length) return res.json({ sheetsByReport: {} });
 
-  const sheets = await RowReportSheet.find({ rowReportId: { $in: ids } })
-    .sort({ cycleNumber: 1 })
-    .lean();
+    const dateFilter = _buildDueDateFilter(req.body);  // period lives in body here
 
-  // Group by reportId
-  const grouped = {};
-  for (const sheet of sheets) {
-    const key = sheet.rowReportId.toString();
-    (grouped[key] ??= []).push(sheet);
+    const sheets = await RowReportSheet.find({
+      rowReportId: { $in: ids },
+      ...dateFilter,
+    })
+      .sort({ cycleNumber: 1 })
+      .lean();
+
+    const grouped = {};
+    for (const sheet of sheets) {
+      const key = sheet.rowReportId.toString();
+      (grouped[key] ??= []).push(sheet);
+    }
+
+    return res.json({ sheetsByReport: grouped });
+  } catch (err) {
+    console.error('listSheetsBulk:', err);
+    return res.status(500).json({ message: err.message });
   }
-  return res.json({ sheetsByReport: grouped });
 };
 
 // PATCH /api/row-reports/:id/resume
@@ -483,7 +587,9 @@ exports.cancelRowReport = async (req, res) => {
 // SHEET OPERATIONS
 // ══════════════════════════════════════════════════════════════════════════════
 
+// ── listSheets (replaces existing) ─────────────────────────────────────────
 // GET /api/row-reports/:id/sheets
+// Query params: period (weekly | monthly | custom), startDate, endDate
 exports.listSheets = async (req, res) => {
   try {
     const report = await RowReport.findById(req.params.id).lean();
@@ -491,11 +597,16 @@ exports.listSheets = async (req, res) => {
 
     assertParticipant(report, req.user.userId);
 
-    const sheets = await RowReportSheet.find({ rowReportId: req.params.id })
+    const dateFilter = _buildDueDateFilter(req.query);
+
+    const sheets = await RowReportSheet.find({
+      rowReportId: req.params.id,
+      ...dateFilter,
+    })
       .sort({ cycleNumber: 1 })
       .lean();
 
-    return res.json({ sheets });
+    return res.json({ sheets, period: req.query.period ?? null });
   } catch (err) {
     if (err.status === 403) return res.status(403).json({ message: err.message });
     console.error('listSheets:', err);

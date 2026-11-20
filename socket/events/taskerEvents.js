@@ -7,7 +7,9 @@ const ReportTemplate = require('../../models/manereja/report-template.js');
 const BusinessProfile = require('../../models/manereja/business-profile.js');
 const ProjectInvitation = require('../../models/manereja/project-invitation.js');
 const User = require('../../models/manereja/user.js');
+const SalesItem = require('../../models/manereja/sales-item.js');
 const { notifyUser } = require('../../services/businessNotificationService');
+const { ExpenseItem } = require('../../models/manereja/expense-item.js');
 const {
   validateTaskWeight,
   updateProjectProgress,
@@ -158,6 +160,9 @@ function formatReportTemplate(template) {
   socket.on('create_project', async ({
     name, description, businessProfileId,
     goalDescription, goalTargetValue, goalUnit, userId,coverImageUrl,
+    salesItemIds,
+    expenseItemIds,
+    status, priority, startDate, endDate,
   }) => {
     try {
       const profile = await BusinessProfile.findById(businessProfileId);
@@ -171,7 +176,12 @@ function formatReportTemplate(template) {
         createdBy: userId, projectLead: userId,
         coverImageUrl: coverImageUrl || null,
         goalDescription, goalTargetValue, goalUnit,
-        status: 'draft',
+        status: status || 'draft',
+        salesItemIds: salesItemIds || [],
+        expenseItemIds: expenseItemIds || [],
+        priority: priority || 'medium',
+        startDate: startDate || null,
+        endDate: endDate || null,
         createdAt: new Date(), updatedAt: new Date(),
       });
 
@@ -192,29 +202,90 @@ function formatReportTemplate(template) {
   // ==========================================
   // UPDATE PROJECT
   // ==========================================
-  socket.on('update_project', async ({ projectId, updates, userId }) => {
-    try {
-      const project = await Project.findById(projectId);
-      if (!project) { socket.emit('tasker_error', { error: 'Project not found' }); return; }
+ socket.on('update_project', async ({ projectId, updates, userId }) => {
+  try {
+    const project = await Project.findById(projectId);
+    if (!project) { socket.emit('tasker_error', { error: 'Project not found' }); return; }
 
-      const profile = await BusinessProfile.findById(project.businessProfileId);
-      if (!profile || !(await isOwnerOrAdmin(profile, userId))) {
-        socket.emit('tasker_error', { error: 'Only owner or admin can update projects' });
+    const profile = await BusinessProfile.findById(project.businessProfileId);
+    if (!profile || !(await isOwnerOrAdmin(profile, userId))) {
+      socket.emit('tasker_error', { error: 'Only owner or admin can update projects' });
+      return;
+    }
+
+    // ── Validate salesItemIds if provided ────────────────────────────────
+    if (updates.salesItemIds !== undefined) {
+      if (!Array.isArray(updates.salesItemIds)) {
+        socket.emit('tasker_error', { error: 'salesItemIds must be an array' });
         return;
       }
 
-      Object.assign(project, updates, { updatedAt: new Date() });
-      await project.save();
-      await project.populate('createdBy', 'name email');
+      if (updates.salesItemIds.length > 0) {
+    
+        const found = await SalesItem.find({
+          _id: { $in: updates.salesItemIds }
+        }).select('_id').lean();
 
-      broadcastToProfile(io, userSockets, project.businessProfileId, 'project_updated', {
-        project: formatProject(project), updatedBy: userId,
-      });
-    } catch (error) {
-      console.error('❌ Error updating project:', error);
-      socket.emit('tasker_error', { error: 'Failed to update project' });
+        if (found.length !== updates.salesItemIds.length) {
+          const foundIds = found.map(s => s._id.toString());
+          const missing  = updates.salesItemIds.filter(id => !foundIds.includes(id));
+          socket.emit('tasker_error', {
+            error: 'One or more sales items not found',
+            missingIds: missing,
+          });
+          return;
+        }
+      }
     }
-  });
+
+
+    if (updates.expenseItemIds !== undefined) {
+  if (!Array.isArray(updates.expenseItemIds)) {
+    socket.emit('tasker_error', { error: 'expenseItemIds must be an array' });
+    return;
+  }
+  if (updates.expenseItemIds.length > 0) {
+    const found = await ExpenseItem.find({
+      _id: { $in: updates.expenseItemIds }
+    }).select('_id').lean();
+
+    if (found.length !== updates.expenseItemIds.length) {
+      const foundIds = found.map(e => e._id.toString());
+      const missing  = updates.expenseItemIds.filter(id => !foundIds.includes(id));
+      socket.emit('tasker_error', {
+        error: 'One or more expense items not found',
+        missingIds: missing,
+      });
+      return;
+    }
+  }
+}
+
+    // ── Allowlist what updates can touch ─────────────────────────────────
+    const allowedFields = [
+      'name', 'description', 'status', 'priority',
+      'startDate', 'endDate', 'goalDescription', 'goalTargetValue', 'goalUnit',
+      'coverImageUrl', 'color', 'icon', 'tags', 'budgetAmount', 'budgetCurrency',
+      'salesItemIds',  // ← now explicitly allowed
+      'expenseItemIds',
+    ];
+
+    for (const field of allowedFields) {
+      if (updates[field] !== undefined) project[field] = updates[field];
+    }
+
+    project.updatedAt = new Date();
+    await project.save();
+    await project.populate('createdBy', 'name email');
+
+    broadcastToProject(io, userSockets, project, 'project_updated', {
+      project: formatProject(project), updatedBy: userId,
+    });
+  } catch (error) {
+    console.error('❌ Error updating project:', error);
+    socket.emit('tasker_error', { error: 'Failed to update project' });
+  }
+});
 
   // ==========================================
   // DELETE PROJECT (Owner/Admin)
@@ -1741,33 +1812,37 @@ function formatReportTemplate(template) {
     };
   }
 
-  function formatProject(project) {
-    return {
-      _id:               project._id.toString(),
-      id:                project._id.toString(),
-      name:              project.name,
-      description:       project.description,
-      businessProfileId: project.businessProfileId.toString(),
-      createdBy:         project.createdBy._id?.toString() || project.createdBy.toString(),
-      projectLead:       project.projectLead.toString(),
-      status:            project.status,
-      priority:          project.priority,
-      startDate:         project.startDate,
-      endDate:           project.endDate,
-      goalDescription:   project.goalDescription,
-      goalTargetValue:   project.goalTargetValue,
-      goalUnit:          project.goalUnit,
-      memberIds:         project.memberIds.map(id => id.toString()),
-      totalTasks:        project.totalTasks,
-      completedTasks:    project.completedTasks,
-      progressPercentage:  project.progressPercentage,
-      totalTaskWeight:     project.totalTaskWeight,
-      completedTaskWeight: project.completedTaskWeight,
-      coverImageUrl:     project.coverImageUrl ?? null,
-      createdAt:         project.createdAt,
-      updatedAt:         project.updatedAt,
-    };
-  }
+
+function formatProject(project) {
+  return {
+    _id:               project._id.toString(),
+    id:                project._id.toString(),
+    name:              project.name,
+    description:       project.description,
+    businessProfileId: project.businessProfileId.toString(),
+    createdBy:         project.createdBy._id?.toString() || project.createdBy.toString(),
+    projectLead:       project.projectLead.toString(),
+    status:            project.status,
+    priority:          project.priority,
+    startDate:         project.startDate,
+    endDate:           project.endDate,
+    goalDescription:   project.goalDescription,
+    goalTargetValue:   project.goalTargetValue,
+    goalUnit:          project.goalUnit,
+    memberIds:         project.memberIds.map(id => id.toString()),
+    totalTasks:        project.totalTasks,
+    completedTasks:    project.completedTasks,
+    progressPercentage:  project.progressPercentage,
+    totalTaskWeight:     project.totalTaskWeight,
+    completedTaskWeight: project.completedTaskWeight,
+    coverImageUrl:     project.coverImageUrl ?? null,
+    salesItemIds:      project.salesItemIds  || [],
+    expenseItemIds: project.expenseItemIds || [],    
+    createdAt:         project.createdAt,
+    updatedAt:         project.updatedAt,
+  };
+}
+
 
   function formatTask(task) {
     let assignedToIds  = [];
