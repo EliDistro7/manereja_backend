@@ -48,6 +48,7 @@ const startRowFlagCron = require('./jobs/rowFlagCron');
 const startPendingNotificationCron = require('./jobs/pendingNotificationCronJob');
 const { userSockets } = require('./socket/base');
 const startTaskChecklistNotificationCron = require('./jobs/taskChecklistNotificationCron');
+const { startNotificationCleanupCron } = require('./jobs/notificationCleanUpService');
 
 
 //const { authenticate } = require('./middleware/auth');

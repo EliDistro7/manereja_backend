@@ -12,6 +12,23 @@
 // (dropdownOptionPoints). The Flutter client scores rows locally using
 // ReportTemplate.scoreRow(); the server stores the config and round-trips
 // it without modification.
+//
+// Added: 'formula' column type — a computed column whose value is derived
+// automatically from a mathematical expression (formulaExpression). Employees
+// cannot edit formula cells. Formula columns are excluded from points scoring.
+//
+// Added: 'image' column type — supports multi-photo upload with maxImages
+// (1–10) and imagePrefix for R2 storage organisation.
+//
+// Added: pointsFormula — an optional expression on any non-formula column
+// that computes awarded points dynamically via the Flutter FormulaEngine.
+// Takes precedence over the flat `points` value when present.
+//
+// Added: isPublic — marks a template as shared across all staff of the
+// business profile. When false (default), only task assignees and managers
+// can see the template and its submissions; approved submissions are frozen.
+// When true, all staff can view submissions and admins/owners can edit rows
+// even after approval.
 
 const mongoose = require('mongoose');
 
@@ -26,35 +43,61 @@ const reportTemplateColumnSchema = new mongoose.Schema({
       'text', 'number', 'date', 'time', 'dropdown',
       'checkbox', 'currency', 'percentage',
       'coordinates',  // lat/lng + address — picked via MapPickerScreen
-      "formula",
-       'image',
+      'formula',      // computed column — read-only for employees
+      'image',        // photo upload — stored in R2
     ],
     required: true,
   },
   required:        { type: Boolean, default: false },
   dropdownOptions: [{ type: String }],
-  pointsFormula: { type: String, default: undefined },
-  formulaExpression: { type: String, default: undefined },
 
+  // ── Formula (value) ──────────────────────────────────────────────────────
+  //
+  // Only meaningful when type === 'formula'.
+  //
+  // Syntax:   {col_id} * {other_col} + 100
+  // Supports: + - * / %
+  //           ROUND(), FLOOR(), CEIL()
+  //           IF(condition, then, else)
+  //           SUM({col_id}), AVG({col_id})  ← across all submitted rows
+  //
+  // Formula columns are always read-only for employees and are excluded
+  // from points scoring.
+  formulaExpression: { type: String, default: undefined },
 
   minValue:        { type: Number },
   maxValue:        { type: Number },
   placeholder:     { type: String },
   defaultValue:    { type: String },
 
-maxImages: {
-  type:    Number,
-  min:     1,
-  max:     10,
-  default: undefined,   // absent unless type === 'image'
-},
-imagePrefix: {
-  type:    String,
-  trim:    true,
-  default: undefined,  // absent unless type === 'image'
+  publicWindow: {
+  type: String,
+  enum: ['all','today','this_week','this_month','this_quarter','this_year',
+         'last_7_days','last_30_days','last_90_days'],
+  default: 'all',
 },
 
-  // ── Points scoring ──────────────────────────────────────────────────────────
+  // ── Image upload ──────────────────────────────────────────────────────────
+  //
+  // Only meaningful when type === 'image'.
+  //
+  // maxImages: how many photos the employee can attach (1–10, default 1).
+  // imagePrefix: R2 storage prefix — defaults to 'reports/images' on the
+  //   client. Admins can override to 'reports/site-photos', 'reports/receipts'
+  //   etc. to keep uploads organised in the bucket.
+  maxImages: {
+    type:    Number,
+    min:     1,
+    max:     10,
+    default: undefined,   // absent unless type === 'image'
+  },
+  imagePrefix: {
+    type:    String,
+    trim:    true,
+    default: undefined,   // absent unless type === 'image'
+  },
+
+  // ── Points scoring ────────────────────────────────────────────────────────
   //
   // points
   //   The base point value for this field.
@@ -62,6 +105,16 @@ imagePrefix: {
   //   • Dropdown fields: used as a fallback when the selected option is not
   //     present in dropdownOptionPoints.
   //   • null/omitted → field is unscored (contributes 0 pts).
+  //   • Formula columns always contribute 0 pts regardless of this value.
+  //
+  // pointsFormula
+  //   Optional on any non-formula column. When set, the Flutter FormulaEngine
+  //   evaluates this expression against the row's data and the result is used
+  //   as the awarded points instead of the flat `points` value. Supply a
+  //   static `points` value alongside it to give progress bars a meaningful
+  //   ceiling; if omitted, the live ceiling equals the live awarded value.
+  //
+  //   Example: 'IF({quality_score} >= 90, 10, IF({quality_score} >= 70, 5, 0))'
   //
   // dropdownOptionPoints
   //   Only meaningful for type === 'dropdown'.
@@ -78,6 +131,8 @@ imagePrefix: {
     min:     0,
     default: null,   // null = unscored
   },
+
+  pointsFormula: { type: String, default: undefined },
 
   dropdownOptionPoints: {
     type:    Map,
@@ -157,6 +212,23 @@ const reportTemplateSchema = new mongoose.Schema({
       message: 'reportingTime must be HH:MM 24-hour format',
     },
   },
+
+  // ── Visibility ─────────────────────────────────────────────────────────────
+  //
+  // false (default) — private template.
+  //   Only the assignees of the task this template is attached to, plus
+  //   managers / owners, can see it and its submissions.
+  //   Approved submissions are frozen for everyone.
+  //
+  // true — shared template.
+  //   Every staff member of [businessProfileId] can see the template and
+  //   read every submission made against it.
+  //   Admins / owners may still edit rows even after a submission is approved,
+  //   making the shared dataset maintainable.
+  //
+  // The server must enforce this rule on every read and write; the Flutter
+  // client uses it only for UI gating.
+  isPublic: { type: Boolean, default: false },
 
   alarms: {
     type:    [templateAlarmSchema],

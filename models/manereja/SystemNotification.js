@@ -75,6 +75,15 @@ SystemNotificationSchema.index(
   { name: 'idx_profile_active_expiry' }
 );
 
+// Auto-delete documents older than 14 days (1,209,600 seconds)
+SystemNotificationSchema.index(
+  { createdAt: 1 },
+  {
+    name:               'idx_ttl_14d',
+    expireAfterSeconds: 1_209_600,   // 14 days
+  }
+);
+
 // ── Helper: is this notification scoped to a specific profile? ────────────────
 SystemNotificationSchema.virtual('isProfileScoped').get(function () {
   return this.businessProfileId != null;

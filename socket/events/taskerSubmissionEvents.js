@@ -26,6 +26,45 @@ function excludeManualEntries() {
   return { isManualEntry: { $ne: true } };
 }
 
+// ─── Public data window ───────────────────────────────────────────────────────
+//
+// Owners / admins pick how much of a shared template's history ordinary staff
+// may read. Mirrors PublicWindow.startFor in report_template_model.dart — keep
+// the two in step.
+//
+// Returns the earliest submissionDate a non-privileged reader may see, or
+// null when the window is 'all' (or unrecognised, which fails open to the
+// previous behaviour rather than hiding data unexpectedly).
+const PUBLIC_WINDOWS = [
+  'all', 'today', 'this_week', 'this_month', 'this_quarter', 'this_year',
+  'last_7_days', 'last_30_days', 'last_90_days',
+];
+
+function publicWindowStart(key, now = new Date()) {
+  const midnight = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+  const minusDays = (d) => {
+    const c = new Date(midnight);
+    c.setDate(c.getDate() - d);
+    return c;
+  };
+
+  switch (key) {
+    case 'today':        return midnight;
+    case 'this_week': {
+      // Monday-based, matching the Dart side.
+      const weekday = (now.getDay() + 6) % 7;
+      return minusDays(weekday);
+    }
+    case 'this_month':   return new Date(now.getFullYear(), now.getMonth(), 1);
+    case 'this_quarter': return new Date(now.getFullYear(), Math.floor(now.getMonth() / 3) * 3, 1);
+    case 'this_year':    return new Date(now.getFullYear(), 0, 1);
+    case 'last_7_days':  return minusDays(6);
+    case 'last_30_days': return minusDays(29);
+    case 'last_90_days': return minusDays(89);
+    default:             return null;
+  }
+}
+
 
 async function resolveTaskContext(taskId) {
   const task = await Task.findById(taskId);
@@ -68,7 +107,7 @@ module.exports = function taskerReportSubmissionEvents(io, socket, userSockets, 
     const role = profile.getUserRole(userId.toString());
     debug(`isOwnerOrAdmin → profile ${profile._id}, userId ${userId}, role: "${role}"`);
     return role === 'owner' || role === 'admin';
-  }
+  };
 
   async function notifyAssigneeOfTaskTemplate(task, newAssigneeIds) {
     const templateId = task.metadata?.get?.('reportTemplateId')
@@ -271,11 +310,6 @@ function findMatchingPeriodIndex(date, periods) {
 /**
  * Builds a human-readable schedule sentence from a template's
  * submissionFrequency + reportingTime fields.
- *
- * Examples:
- *   'daily'    + '18:00' → "a daily report by 18:00"
- *   'weekly'   + '09:00' → "a weekly report by 09:00"
- *   'per-task' + '17:30' → "a report when the task is completed"
  */
 function buildScheduleDescription(frequency, reportingTime) {
   const time = reportingTime ?? '18:00';
@@ -330,12 +364,8 @@ function buildScheduleDescription(frequency, reportingTime) {
       profileMap,
     };
 
-  
-      debug(`emitSubmissionsList → emitting to userId ${target}`);
-      emitToUser(userId, 'report_submissions_list', payload);
-
-     // console.log('submisions payload', payload);
-  
+    debug(`emitSubmissionsList → emitting to userId ${target}`);
+    emitToUser(userId, 'report_submissions_list', payload);
 
     ok(`emitSubmissionsList → done. Sent ${submissions.length} submission(s), ${profiles.length} profile(s) in map`);
   }
@@ -344,6 +374,7 @@ function buildScheduleDescription(frequency, reportingTime) {
   // FORMATTERS
   // ==========================================
 
+// ── FIX 1: include isPublic in formatReportTemplate ─────────────────────────
 function formatReportTemplate(template) {
   return {
     _id:                      template._id.toString(),
@@ -371,15 +402,19 @@ function formatReportTemplate(template) {
         points:               col.points ?? null,
         dropdownOptionPoints: optionPoints,
         formulaExpression:    col.formulaExpression ?? undefined,
-         pointsFormula:        col.pointsFormula     ?? undefined,
+        pointsFormula:        col.pointsFormula     ?? undefined,
+        maxImages:            col.maxImages         ?? undefined,
+        imagePrefix:          col.imagePrefix       ?? undefined,
       };
     }),
     requiresApproval:         template.requiresApproval,
     allowMultipleSubmissions: template.allowMultipleSubmissions,
     submissionFrequency:      template.submissionFrequency,
     reportingTime:            template.reportingTime ?? '18:00',
-    isDeleted:                template.isDeleted ?? false,
-    alarms:                   template.alarms ?? [],
+    isPublic:                 template.isPublic      ?? false,   // ← FIX 1
+    publicWindow:             template.publicWindow  ?? 'all',    // ← FIX 12
+    isDeleted:                template.isDeleted     ?? false,
+    alarms:                   template.alarms        ?? [],
     createdAt:                template.createdAt,
     updatedAt:                template.updatedAt,
   };
@@ -466,12 +501,10 @@ socket.on('connection_ready', async ({ userId, businessProfileId }) => {
     debug(`connection_ready → found ${managedProfileIds.length} managed profile(s) for ${userId}:`, managedProfileIds);
 
     if (managedProfileIds.length > 0) {
-      // ── Profile filter — scoped to current profile if provided ───────────
       const profileFilter = businessProfileId
         ? { businessProfileId }
         : { businessProfileId: { $in: managedProfileIds } };
 
-      // ── All submissions for this profile (staff reports) ─────────────────
       const staffSubmissions = await ReportSubmission.find({
         ...profileFilter,
         ...notDeleted(),
@@ -483,7 +516,6 @@ socket.on('connection_ready', async ({ userId, businessProfileId }) => {
 
       debug(`connection_ready → staff submissions: ${staffSubmissions.length}`);
 
-      // ── Owner's own submissions (they may also be task assignees) ────────
       const ownSubmissions = await ReportSubmission.find({
         submittedBy: userId,
         ...(businessProfileId ? { businessProfileId } : {}),
@@ -497,7 +529,6 @@ socket.on('connection_ready', async ({ userId, businessProfileId }) => {
 
       debug(`connection_ready → own submissions: ${ownSubmissions.length}`);
 
-      // ── Merge, dedup by _id — staff list wins on conflict ────────────────
       const mergedMap = new Map();
       for (const s of ownSubmissions)   mergedMap.set(s._id.toString(), s);
       for (const s of staffSubmissions) mergedMap.set(s._id.toString(), s);
@@ -506,7 +537,6 @@ socket.on('connection_ready', async ({ userId, businessProfileId }) => {
       log(`connection_ready → ${submissions.length} total submission(s) for owner/admin ${userId} `
         + `(staff: ${staffSubmissions.length}, own: ${ownSubmissions.length})`);
 
-      // Always emit — even when empty — so Flutter clears isLoading.
       await emitSubmissionsList({
         target: userId,
         isSocket: false,
@@ -518,7 +548,6 @@ socket.on('connection_ready', async ({ userId, businessProfileId }) => {
       ok(`connection_ready → flushed ${submissions.length} submission(s) to owner/admin ${userId}`);
 
     } else {
-      // ── Regular employee: fetch their own submissions ────────────────────
       log(`connection_ready → ${userId} is a regular employee, fetching own submissions`);
 
       const mySubmissions = await ReportSubmission.find({
@@ -534,7 +563,6 @@ socket.on('connection_ready', async ({ userId, businessProfileId }) => {
 
       log(`connection_ready → found ${mySubmissions.length} own submission(s) for employee ${userId}`);
 
-      // Always emit — even when empty — so Flutter clears isLoading.
       await emitSubmissionsList({
         target: userId,
         isSocket: false,
@@ -549,8 +577,6 @@ socket.on('connection_ready', async ({ userId, businessProfileId }) => {
   } catch (error) {
     err('connection_ready flush failed:', error);
 
-    // Emit an empty list so Flutter is never left stuck in a loading state
-    // even when the server-side resolution throws.
     try {
       emitToUser(userId, 'report_submissions_list', {
         submissions: [],
@@ -568,8 +594,10 @@ socket.on('connection_ready', async ({ userId, businessProfileId }) => {
     projectId, businessProfileId, name, description,
     columns, requiresApproval, allowMultipleSubmissions,
     submissionFrequency, userId, reportingTime,
+    isPublic,      // ← FIX 2: accept isPublic from Flutter
+    publicWindow,  // ← FIX 12: how much history shared staff may read
   }) => {
-    log(`create_report_template → userId: ${userId}, profileId: ${businessProfileId}, projectId: ${projectId}, name: "${name}"`);
+    log(`create_report_template → userId: ${userId}, profileId: ${businessProfileId}, projectId: ${projectId}, name: "${name}", isPublic: ${isPublic ?? false}`);
     try {
       const profile = await BusinessProfile.findById(businessProfileId);
       debug(`create_report_template → profile found:`, profile ? profile._id : 'NOT FOUND');
@@ -587,6 +615,10 @@ socket.on('connection_ready', async ({ userId, businessProfileId }) => {
         allowMultipleSubmissions: allowMultipleSubmissions ?? false,
         submissionFrequency:      submissionFrequency      ?? 'daily',
         reportingTime:            reportingTime            ?? '18:00',
+        isPublic:                 isPublic                 ?? false,  // ← FIX 2
+        publicWindow:             PUBLIC_WINDOWS.includes(publicWindow)
+                                    ? publicWindow
+                                    : 'all',                           // ← FIX 12
       });
 
       await template.save();
@@ -647,13 +679,50 @@ socket.on('get_report_templates_by_profile', async ({ businessProfileId, userId,
       return;
     }
 
-    // When includeDeleted is true (admin fetching the trash tab) skip the notDeleted filter
-    const deletedFilter = includeDeleted ? {} : notDeleted();
+    // ── FIX 7: scope the list by the caller's role ───────────────────────────
+    // Previously this returned every template of the profile to anyone who
+    // knew the profile id.  Owners / admins still get everything; everyone
+    // else gets the shared (isPublic) templates plus the ones attached to
+    // tasks they are assigned to.
+    const profile = await BusinessProfile.findById(businessProfileId);
+    if (!profile) {
+      warn(`get_report_templates_by_profile → profile ${businessProfileId} NOT FOUND`);
+      socket.emit('tasker_error', { error: 'Business profile not found' });
+      return;
+    }
 
-    const templates = await ReportTemplate.find({ businessProfileId, ...deletedFilter })
-      .sort({ createdAt: -1 });
+    const role = profile.getUserRole(userId.toString());
+    if (!role) {
+      warn(`get_report_templates_by_profile → ${userId} is not a member of profile ${businessProfileId} — denied`);
+      socket.emit('tasker_error', { error: 'Access denied' });
+      return;
+    }
+    const privileged = role === 'owner' || role === 'admin';
 
-    ok(`get_report_templates_by_profile → found ${templates.length} template(s) for profile ${businessProfileId} (includeDeleted: ${includeDeleted ?? false})`);
+    let templateQuery;
+    if (privileged) {
+      const deletedFilter = includeDeleted ? {} : notDeleted();
+      templateQuery = { businessProfileId, ...deletedFilter };
+    } else {
+      const myTasks = await Task.find({ assignedTo: userId }).select('metadata').lean();
+      const myTemplateIds = [...new Set(
+        myTasks
+          .map(t => t.metadata?.reportTemplateId)
+          .filter(Boolean)
+          .map(String)
+          .filter(id => /^[0-9a-fA-F]{24}$/.test(id))
+      )];
+      debug(`get_report_templates_by_profile → member scope: public + ${myTemplateIds.length} assigned template(s)`);
+      templateQuery = {
+        businessProfileId,
+        ...notDeleted(),
+        $or: [{ isPublic: true }, { _id: { $in: myTemplateIds } }],
+      };
+    }
+
+    const templates = await ReportTemplate.find(templateQuery).sort({ createdAt: -1 });
+
+    ok(`get_report_templates_by_profile → found ${templates.length} template(s) for profile ${businessProfileId} (role: ${role}, includeDeleted: ${includeDeleted ?? false})`);
     socket.emit('report_templates_list', {
       businessProfileId,
       templates: templates.map(t => formatReportTemplate(t)),
@@ -667,22 +736,16 @@ socket.on('get_report_templates_by_profile', async ({ businessProfileId, userId,
   // ==========================================
   // ATTACH REPORT TEMPLATE TO TASK
   // ==========================================
-// ==========================================
-// ATTACH REPORT TEMPLATE TO TASK
-// ==========================================
 socket.on('attach_report_template_to_task', async ({ taskId, templateId, userId }) => {
   log(`attach_report_template_to_task → userId: ${userId}, taskId: ${taskId}, templateId: ${templateId}`);
   try {
-    // ── 1. Task lookup ────────────────────────────────────────────────────
     const task = await Task.findById(taskId);
     if (!task) {
       warn(`attach_report_template_to_task → ❌ task ${taskId} NOT FOUND`);
       socket.emit('tasker_error', { error: 'Task not found' });
       return;
     }
-    debug(`attach_report_template_to_task → task: "${task.title}" (projectId: ${task.projectId})`);
 
-    // ── 2. Project lookup ─────────────────────────────────────────────────
     const project = await Project.findById(task.projectId);
     if (!project) {
       warn(`attach_report_template_to_task → ❌ project ${task.projectId} NOT FOUND`);
@@ -690,7 +753,6 @@ socket.on('attach_report_template_to_task', async ({ taskId, templateId, userId 
       return;
     }
 
-    // ── 3. Permission check ───────────────────────────────────────────────
     const profile = await BusinessProfile.findById(project.businessProfileId);
     if (!profile) {
       warn(`attach_report_template_to_task → ❌ profile ${project.businessProfileId} NOT FOUND`);
@@ -704,16 +766,13 @@ socket.on('attach_report_template_to_task', async ({ taskId, templateId, userId 
       return;
     }
 
-    // ── 4. Template lookup ────────────────────────────────────────────────
- const template = await ReportTemplate.findById(templateId);
-if (!template || template.isDeleted) {
-  warn(`attach_report_template_to_task → ❌ template ${templateId} NOT FOUND or deleted`);
-  socket.emit('tasker_error', { error: 'Report template not found' });
-  return;
-}
-    debug(`attach_report_template_to_task → template: "${template.name}", frequency: "${template.submissionFrequency}", reportingTime: "${template.reportingTime}"`);
+    const template = await ReportTemplate.findById(templateId);
+    if (!template || template.isDeleted) {
+      warn(`attach_report_template_to_task → ❌ template ${templateId} NOT FOUND or deleted`);
+      socket.emit('tasker_error', { error: 'Report template not found' });
+      return;
+    }
 
-    // ── 5. Write metadata ─────────────────────────────────────────────────
     if (!task.metadata) task.metadata = new Map();
     task.metadata.set('reportTemplateId', templateId);
     task.markModified('metadata');
@@ -730,25 +789,21 @@ if (!template || template.isDeleted) {
       updateType: 'template_attached',
     });
 
-    // ── 6. Build a human-readable schedule description ────────────────────
     const scheduleDescription = buildScheduleDescription(
       template.submissionFrequency,
       template.reportingTime,
     );
 
-    // ── 7. Notify each assignee via socket + push ─────────────────────────
     debug(`attach_report_template_to_task → notifying ${task.assignedTo.length} assignee(s)`);
     for (const assignee of task.assignedTo) {
       const assigneeId = assignee._id?.toString() || assignee.toString();
       log(`attach_report_template_to_task → notifying assignee ${assigneeId}`);
 
-      // Socket (online) — full template detail so the client can render the form
       emitToUser(assigneeId, 'report_template_attached_to_your_task', {
         task:     formatTask(task),
         template: formatReportTemplate(template),
       });
 
-      // Push (offline / backgrounded)
       notifyUser(assigneeId, {
         title:    `📋 Report required for "${task.title}"`,
         body:     `You must now submit ${scheduleDescription} for this task using the "${template.name}" template.`,
@@ -756,13 +811,13 @@ if (!template || template.isDeleted) {
         priority: 'normal',
         persist:  true,
         metadata: {
-          event:             'template_attached',
-          taskId:            taskId.toString(),
-          templateId:        templateId.toString(),
-          taskTitle:         task.title,
-          templateName:      template.name,
+          event:               'template_attached',
+          taskId:              taskId.toString(),
+          templateId:          templateId.toString(),
+          taskTitle:           task.title,
+          templateName:        template.name,
           submissionFrequency: template.submissionFrequency,
-          reportingTime:     template.reportingTime,
+          reportingTime:       template.reportingTime,
         },
         actions: [
           {
@@ -790,7 +845,6 @@ if (!template || template.isDeleted) {
 socket.on('undelete_report_template', async ({ templateId, userId }) => {
   log(`undelete_report_template → userId: ${userId}, templateId: ${templateId}`);
   try {
-    // findById sees all docs regardless of isDeleted, which is what we want here
     const template = await ReportTemplate.findById(templateId);
     if (!template) {
       warn(`undelete_report_template → template ${templateId} not found`);
@@ -840,11 +894,11 @@ socket.on('undelete_report_template', async ({ templateId, userId }) => {
   socket.on('update_report_template', async ({ templateId, updates, userId }) => {
     log(`update_report_template → userId: ${userId}, templateId: ${templateId}`);
     try {
-     const template = await ReportTemplate.findById(templateId);
-if (!template || template.isDeleted) {
-  socket.emit('tasker_error', { error: 'Template not found' });
-  return;
-}
+      const template = await ReportTemplate.findById(templateId);
+      if (!template || template.isDeleted) {
+        socket.emit('tasker_error', { error: 'Template not found' });
+        return;
+      }
 
       const profile = await BusinessProfile.findById(template.businessProfileId);
       if (!profile || !(await isOwnerOrAdmin(profile, userId))) {
@@ -852,14 +906,25 @@ if (!template || template.isDeleted) {
         return;
       }
 
-      const allowed = ['name', 'description', 'columns', 'requiresApproval',
-                       'allowMultipleSubmissions', 'submissionFrequency', 'reportingTime', 'alarms'];
+      // ── FIX 3: add isPublic to the allowed update fields ─────────────────
+      const allowed = [
+        'name', 'description', 'columns', 'requiresApproval',
+        'allowMultipleSubmissions', 'submissionFrequency', 'reportingTime',
+        'alarms', 'isPublic',                  // ← FIX 3
+        'publicWindow',                        // ← FIX 12
+      ];
       for (const field of allowed) {
-        if (updates[field] !== undefined) template[field] = updates[field];
+        if (updates[field] === undefined) continue;
+        // Reject an unknown window rather than storing a value that would
+        // silently fail open to 'all' on every later read.
+        if (field === 'publicWindow' && !PUBLIC_WINDOWS.includes(updates[field])) {
+          warn(`update_report_template → rejected unknown publicWindow "${updates[field]}"`);
+          continue;
+        }
+        template[field] = updates[field];
       }
       template.updatedAt = new Date();
       await template.save();
-
 
       const formatted = formatReportTemplate(template);
       socket.emit('report_template_updated', { success: true, template: formatted });
@@ -882,8 +947,9 @@ if (!template || template.isDeleted) {
   socket.on('save_report_submission', async ({
     submissionId, templateId, taskId, rows,
     submissionDate, isDraft, userId,
+    allowApprovedEdit, preserveStatus,   // ← FIX 4: accept override flags
   }) => {
-    log(`save_report_submission → userId: ${userId}, taskId: ${taskId}, templateId: ${templateId}, isDraft: ${isDraft}, submissionId: ${submissionId ?? 'NEW'}`);
+    log(`save_report_submission → userId: ${userId}, taskId: ${taskId}, templateId: ${templateId}, isDraft: ${isDraft}, submissionId: ${submissionId ?? 'NEW'}, allowApprovedEdit: ${allowApprovedEdit ?? false}`);
     debug(`save_report_submission → rows count: ${rows?.length ?? 0}`);
 
     try {
@@ -894,15 +960,23 @@ if (!template || template.isDeleted) {
         socket.emit('tasker_error', { error: 'Task not found' });
         return;
       }
-      debug(`save_report_submission → task: "${task.title}" (projectId: ${task.projectId}, businessProfileId: ${task.businessProfileId ?? '⚠️ MISSING'})`);
 
-      // ── 2. Assignee check ─────────────────────────────────────────────────
+      // ── 2. Assignee + admin check ─────────────────────────────────────────
       const assignedToStrings = task.assignedTo.map(id => id.toString());
       const isAssignee = assignedToStrings.includes(userId.toString());
-      debug(`save_report_submission → assignedTo: [${assignedToStrings.join(', ')}], userId: "${userId}", isAssignee: ${isAssignee}`);
 
-      if (!isAssignee) {
-        warn(`save_report_submission → ❌ userId ${userId} is NOT in assignedTo — BLOCKED`);
+      // Resolve the profile for admin check
+      let callerIsAdmin = false;
+      const callerProject = await Project.findById(task.projectId).select('businessProfileId');
+      if (callerProject) {
+        const callerProfile = await BusinessProfile.findById(callerProject.businessProfileId);
+        if (callerProfile) callerIsAdmin = await isOwnerOrAdmin(callerProfile, userId);
+      }
+
+      debug(`save_report_submission → isAssignee: ${isAssignee}, isAdmin: ${callerIsAdmin}`);
+
+      if (!isAssignee && !callerIsAdmin) {
+        warn(`save_report_submission → ❌ userId ${userId} is neither assignee nor admin — BLOCKED`);
         socket.emit('tasker_error', { error: 'Only assignee can submit reports' });
         return;
       }
@@ -914,7 +988,6 @@ if (!template || template.isDeleted) {
         socket.emit('tasker_error', { error: 'Report template not found' });
         return;
       }
-      debug(`save_report_submission → template: "${template.name}" (profileId: ${template.businessProfileId})`);
 
       // ── 4. Resolve businessProfileId ─────────────────────────────────────
       let resolvedBusinessProfileId = task.businessProfileId?.toString();
@@ -922,7 +995,6 @@ if (!template || template.isDeleted) {
         warn(`save_report_submission → task.businessProfileId missing — fetching from project`);
         const project = await Project.findById(task.projectId).select('businessProfileId');
         resolvedBusinessProfileId = project?.businessProfileId?.toString();
-        debug(`save_report_submission → resolved businessProfileId from project: ${resolvedBusinessProfileId ?? '❌ STILL NULL'}`);
       }
 
       if (!resolvedBusinessProfileId) {
@@ -944,21 +1016,46 @@ if (!template || template.isDeleted) {
         }
         debug(`save_report_submission → existing status: "${submission.status}"`);
 
-        if (submission.status !== 'draft' && submission.status !== 'rejected') {
+        // ── FIX 4: allow approved edits on public templates by admins ────────
+        const isApproved = submission.status === 'approved';
+        if (isApproved) {
+          // Only allow if: template is public AND caller is admin AND flag was set
+          if (!allowApprovedEdit || !callerIsAdmin || !template.isPublic) {
+            warn(`save_report_submission → ❌ cannot edit approved submission ${submissionId} — allowApprovedEdit:${allowApprovedEdit}, isAdmin:${callerIsAdmin}, isPublic:${template.isPublic}`);
+            socket.emit('tasker_error', { error: 'Cannot edit an approved report' });
+            return;
+          }
+          log(`save_report_submission → ✅ approved-edit override granted for submission ${submissionId}`);
+        } else if (submission.status !== 'draft' && submission.status !== 'rejected') {
           warn(`save_report_submission → ❌ cannot edit submission with status "${submission.status}"`);
           socket.emit('tasker_error', { error: 'Cannot edit submitted or approved reports' });
           return;
         }
+
         submission.rows      = rows;
         submission.updatedAt = new Date();
-        if (!isDraft) {
+
+        if (isApproved && preserveStatus) {
+          // Keep the submission approved after the admin edit — don't requeue
+          debug(`save_report_submission → preserveStatus=true, keeping status as "approved"`);
+        } else if (!isDraft) {
           submission.status      = 'submitted';
           submission.submittedAt = new Date();
         }
+
         await submission.save();
         ok(`save_report_submission → ✅ updated submission ${submissionId}, status: "${submission.status}"`);
       } else {
-        log(`save_report_submission → creating NEW submission (profileId: ${resolvedBusinessProfileId}, projectId: ${task.projectId})`);
+        log(`save_report_submission → creating NEW submission`);
+
+        // Non-assignees (admins only reach here for public templates) cannot create
+        // new submissions on behalf of employees — only edit existing ones.
+        if (!isAssignee) {
+          warn(`save_report_submission → ❌ admin tried to create a NEW submission — not permitted`);
+          socket.emit('tasker_error', { error: 'Only the task assignee can create a new submission' });
+          return;
+        }
+
         submission = new ReportSubmission({
           templateId,
           taskId,
@@ -982,7 +1079,7 @@ if (!template || template.isDeleted) {
       });
 
       // ── 6. Notify owner/admins if not a draft ─────────────────────────────
-      if (!isDraft) {
+      if (!isDraft && submission.status !== 'approved') {
         log(`save_report_submission → notifying privileged users`);
 
         const project = await Project.findById(task.projectId);
@@ -1003,7 +1100,6 @@ if (!template || template.isDeleted) {
         const adminIds = Object.entries(membersRaw)
           .filter(([, m]) => m.role === 'admin')
           .map(([id]) => id);
-        debug(`save_report_submission → notifying owner: ${profile.ownerId}, admins: [${adminIds.join(', ')}]`);
 
         const payload = {
           submission: formatReportSubmission(submission),
@@ -1011,10 +1107,8 @@ if (!template || template.isDeleted) {
           template:   formatReportTemplate(template),
         };
 
-        // Socket (online admins)
         await emitSubmissionUpsertToPrivileged(profile, 'report_submission_received', payload);
 
-        // Push (offline admins) — fetch submitter name in one query
         const submitterName = (await User.findById(userId).select('name').lean())?.name ?? 'An employee';
 
         notifyProfileAdmins(resolvedBusinessProfileId, {
@@ -1037,7 +1131,7 @@ if (!template || template.isDeleted) {
 
         ok(`save_report_submission → ✅ notified privileged users of profile ${profile._id}`);
       } else {
-        log(`save_report_submission → draft saved, no notification sent`);
+        log(`save_report_submission → draft or preserved-approved saved, no notification sent`);
       }
     } catch (error) {
       err('save_report_submission failed:', error);
@@ -1076,10 +1170,8 @@ socket.on('get_report_submissions', async ({
     let isPrivileged      = false;
     let managedProfileIds = [];
 
-    // ── Scope 1: taskId provided — derive profile from task's project ────────
     if (taskId && !projectId) {
       const task = await Task.findById(taskId);
-      debug(`get_report_submissions → task lookup:`, task ? task._id : 'NOT FOUND');
       if (task) {
         const project = await Project.findById(task.projectId);
         if (project) {
@@ -1091,10 +1183,8 @@ socket.on('get_report_submissions', async ({
         }
       }
 
-    // ── Scope 2: projectId provided — derive profile from project ────────────
     } else if (projectId) {
       const project = await Project.findById(projectId);
-      debug(`get_report_submissions → project lookup:`, project ? project._id : 'NOT FOUND');
       if (project) {
         const profile = await BusinessProfile.findById(project.businessProfileId);
         if (profile && (await isOwnerOrAdmin(profile, userId))) {
@@ -1103,7 +1193,6 @@ socket.on('get_report_submissions', async ({
         }
       }
 
-    // ── Scope 3: specific businessProfileId provided — fast path ────────────
     } else if (businessProfileId) {
       query.businessProfileId = businessProfileId;
 
@@ -1113,10 +1202,8 @@ socket.on('get_report_submissions', async ({
         managedProfileIds = [businessProfileId];
       }
 
-    // ── Scope 4: no scope — load all profiles the user manages ──────────────
     } else {
       const user = await User.findById(userId).select('businessProfileIds');
-      debug(`get_report_submissions → user.businessProfileIds count: ${user?.businessProfileIds?.length ?? 0}`);
 
       if (user?.businessProfileIds?.length) {
         const profiles = await BusinessProfile.find({
@@ -1124,14 +1211,10 @@ socket.on('get_report_submissions', async ({
           ...notDeleted(),
         }).select('_id ownerId members');
 
-        debug(`get_report_submissions → loaded ${profiles.length} profile(s) for role check`);
-
         const managedProfiles = profiles.filter(profile => {
           const role = profile.getUserRole(userId.toString());
           return role === 'owner' || role === 'admin';
         });
-
-        debug(`get_report_submissions → managed profiles:`, managedProfiles.map(p => p._id.toString()));
 
         if (managedProfiles.length > 0) {
           isPrivileged      = true;
@@ -1143,7 +1226,6 @@ socket.on('get_report_submissions', async ({
 
     log(`get_report_submissions → isPrivileged: ${isPrivileged}, managedProfileIds:`, managedProfileIds);
 
-    // ── submittedBy guard ────────────────────────────────────────────────────
     if (!isPrivileged) {
       if (employeeId && employeeId !== userId) {
         warn(`get_report_submissions → employee ${userId} tried to view submissions for ${employeeId} — denied`);
@@ -1151,13 +1233,9 @@ socket.on('get_report_submissions', async ({
         return;
       }
       query.submittedBy = userId;
-      debug(`get_report_submissions → scoping to own submissions for userId ${userId}`);
     } else if (employeeId) {
       query.submittedBy = employeeId;
-      debug(`get_report_submissions → privileged user scoping to employeeId ${employeeId}`);
     }
-
-    debug(`get_report_submissions → final query:`, JSON.stringify(query));
 
     const submissions = await ReportSubmission.find(query)
       .populate('submittedBy', 'name email profilePicture')
@@ -1189,7 +1267,6 @@ socket.on('get_report_compliance', async ({ taskId, templateId, startDate, endDa
   log(`get_report_compliance → userId: ${userId}, taskId: ${taskId}, templateId: ${templateId}`);
  
   try {
-    // ── 1. Task lookup ──────────────────────────────────────────────────────
     const task = await Task.findById(taskId);
     if (!task) {
       warn(`get_report_compliance → task ${taskId} NOT FOUND`);
@@ -1197,7 +1274,6 @@ socket.on('get_report_compliance', async ({ taskId, templateId, startDate, endDa
       return;
     }
  
-    // ── 2. Permission check — owner / admin only ────────────────────────────
     const profile = await BusinessProfile.findById(
       task.businessProfileId || (await Project.findById(task.projectId))?.businessProfileId
     );
@@ -1208,7 +1284,6 @@ socket.on('get_report_compliance', async ({ taskId, templateId, startDate, endDa
       return;
     }
  
-    // ── 3. Template lookup ──────────────────────────────────────────────────
     const template = await ReportTemplate.findById(templateId);
     if (!template) {
       warn(`get_report_compliance → template ${templateId} NOT FOUND`);
@@ -1216,8 +1291,6 @@ socket.on('get_report_compliance', async ({ taskId, templateId, startDate, endDa
       return;
     }
  
-    // ── 4. Resolve date range ───────────────────────────────────────────────
-    // Default: task startDate → today (or task dueDate if it's in the past)
     const rangeStart = startDate
       ? new Date(startDate)
       : (task.startDate ? new Date(task.startDate) : new Date(task.createdAt));
@@ -1228,13 +1301,8 @@ socket.on('get_report_compliance', async ({ taskId, templateId, startDate, endDa
       ? new Date(endDate)
       : (taskDue && taskDue < now ? taskDue : now);
  
-    // Ensure rangeStart is at the very beginning of the day
     rangeStart.setHours(0, 0, 0, 0);
  
-    debug(`get_report_compliance → range: ${rangeStart.toISOString()} → ${rangeEnd.toISOString()}`);
-    debug(`get_report_compliance → frequency: "${template.submissionFrequency}", reportingTime: "${template.reportingTime}"`);
- 
-    // ── 5. Generate expected periods ────────────────────────────────────────
     const expectedPeriods = generateExpectedPeriods(
       template.submissionFrequency,
       rangeStart,
@@ -1243,7 +1311,6 @@ socket.on('get_report_compliance', async ({ taskId, templateId, startDate, endDa
     );
     log(`get_report_compliance → ${expectedPeriods.length} expected period(s)`);
  
-    // ── 6. Fetch all submissions for this task+template ─────────────────────
     const submissions = await ReportSubmission.find({
       taskId,
       templateId,
@@ -1255,11 +1322,9 @@ socket.on('get_report_compliance', async ({ taskId, templateId, startDate, endDa
  
     log(`get_report_compliance → ${submissions.length} submission(s) found`);
  
-    // ── 7. Resolve assignee details ─────────────────────────────────────────
     const assigneeIds = (task.assignedTo || []).map(a =>
       (a._id || a).toString()
     );
-    debug(`get_report_compliance → assignees:`, assigneeIds);
  
     const assigneeUsers = await User.find({
       _id: { $in: assigneeIds },
@@ -1270,16 +1335,6 @@ socket.on('get_report_compliance', async ({ taskId, templateId, startDate, endDa
       assigneeMap[u._id.toString()] = u;
     }
  
-    // ── 8. Build compliance matrix ──────────────────────────────────────────
-    //
-    // Structure:
-    //   complianceMatrix[assigneeId][periodIndex] = submission | null
-    //
-    // A submission "covers" a period when its submissionDate falls within
-    // [periodStart, periodEnd].  For per-task frequency the single period
-    // covers the whole range, so any submission qualifies.
- 
-    // Group submissions by assignee
     const subsByAssignee = {};
     for (const sub of submissions) {
       const sid = (sub.submittedBy._id || sub.submittedBy).toString();
@@ -1294,27 +1349,24 @@ socket.on('get_report_compliance', async ({ taskId, templateId, startDate, endDa
       const userInfo = assigneeMap[assigneeId];
       const mySubs   = subsByAssignee[assigneeId] || [];
  
-      // Map period index → best submission (prefer approved > submitted > draft > rejected)
       const statusPriority = { approved: 4, submitted: 3, draft: 2, rejected: 1 };
-      const periodMap = {}; // index → submission
+      const periodMap = {};
  
       for (const sub of mySubs) {
         const dateToCheck = sub.submittedAt || sub.submissionDate || sub.createdAt;
         const idx = findMatchingPeriodIndex(dateToCheck, expectedPeriods);
-        if (idx === -1) continue; // outside range
+        if (idx === -1) continue;
  
         const existing = periodMap[idx];
         if (!existing) {
           periodMap[idx] = sub;
         } else {
-          // Keep the higher-priority status
           const newPriority = statusPriority[sub.status]      || 0;
           const oldPriority = statusPriority[existing.status] || 0;
           if (newPriority > oldPriority) periodMap[idx] = sub;
         }
       }
  
-      // Build per-period compliance rows
       const periodRows = expectedPeriods.map((period, idx) => {
         const sub       = periodMap[idx] || null;
         const submitted = sub !== null;
@@ -1355,16 +1407,11 @@ socket.on('get_report_compliance', async ({ taskId, templateId, startDate, endDa
       });
     }
  
-    // ── 9. Overall compliance rate ──────────────────────────────────────────
     const totalExpected = assigneeIds.length * expectedPeriods.length;
     const overallRate   = totalExpected > 0
       ? (totalActualSubmissions / totalExpected) * 100
       : 100;
  
-    ok(`get_report_compliance → overall rate: ${overallRate.toFixed(1)}%, `
-      + `expected: ${totalExpected}, actual: ${totalActualSubmissions}`);
- 
-    // ── 10. Emit ────────────────────────────────────────────────────────────
     socket.emit('report_compliance_data', {
       success: true,
       compliance: {
@@ -1402,7 +1449,6 @@ socket.on('get_report_compliance', async ({ taskId, templateId, startDate, endDa
         socket.emit('tasker_error', { error: 'Submission not found' });
         return;
       }
-      debug(`approve_report_submission → current status: "${submission.status}"`);
 
       const profile = await BusinessProfile.findById(submission.businessProfileId);
       if (!profile || !(await isOwnerOrAdmin(profile, userId))) {
@@ -1418,21 +1464,17 @@ socket.on('get_report_compliance', async ({ taskId, templateId, startDate, endDa
       const formattedSubmission = formatReportSubmission(submission);
       ok(`approve_report_submission → submission ${submissionId} approved by ${userId}`);
 
-      // Socket: notify approver's own UI + all admins
       socket.emit('report_submission_approved', { success: true, submission: formattedSubmission });
       await emitSubmissionUpsertToPrivileged(profile, 'report_submission_approved', {
         success: true, submission: formattedSubmission,
       });
 
-      // Socket: notify the submitter
       const submittedById = submission.submittedBy._id?.toString() || submission.submittedBy.toString();
-      log(`approve_report_submission → notifying submitter ${submittedById}`);
       emitToUser(submittedById, 'your_report_submission_approved', {
         submission: formattedSubmission,
         reviewNotes,
       });
 
-      // Push: notify the submitter (offline / backgrounded)
       notifyUser(submittedById, {
         title:    '✅ Report Approved',
         body:     reviewNotes
@@ -1449,21 +1491,17 @@ socket.on('get_report_compliance', async ({ taskId, templateId, startDate, endDa
         actions: [{ label: 'View My Reports', deepLink: '/reports/my-history', isPrimary: true }],
       }).catch(e => warn(`approve_report_submission → push to submitter ${submittedById} failed:`, e.message));
 
-      // Broadcast task update to project members
       const task    = await Task.findById(submission.taskId)
         .populate('assignedTo', 'name email profilePicture')
         .populate('createdBy', 'name email');
       const project = await Project.findById(submission.projectId);
 
       if (task && project) {
-        debug(`approve_report_submission → broadcasting task_updated to project ${project._id}`);
         await broadcastToProject(project, 'task_updated', {
           task:       formatTask(task),
           updateType: 'status_updated_from_report',
           source:     'report_review',
         });
-      } else {
-        warn(`approve_report_submission → task or project not found for broadcast (taskId: ${submission.taskId}, projectId: ${submission.projectId})`);
       }
     } catch (error) {
       err('approve_report_submission failed:', error);
@@ -1483,7 +1521,6 @@ socket.on('get_report_compliance', async ({ taskId, templateId, startDate, endDa
         socket.emit('tasker_error', { error: 'Submission not found' });
         return;
       }
-      debug(`reject_report_submission → current status: "${submission.status}"`);
 
       const profile = await BusinessProfile.findById(submission.businessProfileId);
       if (!profile || !(await isOwnerOrAdmin(profile, userId))) {
@@ -1499,21 +1536,17 @@ socket.on('get_report_compliance', async ({ taskId, templateId, startDate, endDa
       const formattedSubmission = formatReportSubmission(submission);
       ok(`reject_report_submission → submission ${submissionId} rejected by ${userId}`);
 
-      // Socket: notify approver's own UI + all admins
       socket.emit('report_submission_rejected', { success: true, submission: formattedSubmission });
       await emitSubmissionUpsertToPrivileged(profile, 'report_submission_rejected', {
         success: true, submission: formattedSubmission,
       });
 
-      // Socket: notify the submitter
       const submittedById = submission.submittedBy._id?.toString() || submission.submittedBy.toString();
-      log(`reject_report_submission → notifying submitter ${submittedById}`);
       emitToUser(submittedById, 'your_report_submission_rejected', {
         submission: formattedSubmission,
         reviewNotes,
       });
 
-      // Push: notify the submitter (offline / backgrounded) — high priority for rejections
       notifyUser(submittedById, {
         title:    '❌ Report Rejected',
         body:     reviewNotes
@@ -1528,7 +1561,7 @@ socket.on('get_report_compliance', async ({ taskId, templateId, startDate, endDa
           reviewedBy:   userId.toString(),
           reviewNotes:  reviewNotes ?? '',
         },
-         actions:  [{ label: 'View My Reports', deepLink: '/reports/my-history', isPrimary: true }],
+        actions: [{ label: 'View My Reports', deepLink: '/reports/my-history', isPrimary: true }],
       }).catch(e => warn(`reject_report_submission → push to submitter ${submittedById} failed:`, e.message));
 
     } catch (error) {
@@ -1543,7 +1576,7 @@ socket.on('get_report_compliance', async ({ taskId, templateId, startDate, endDa
  socket.on('get_consolidated_report', async ({
   taskId, templateId, startDate, endDate, userId,
 }) => {
-  log(`get_consolidated_report → userId: ${userId}, taskId: ${taskId}, templateId: ${templateId}, range: ${startDate ?? '*'} → ${endDate ?? '*'}`);
+  log(`get_consolidated_report → userId: ${userId}, taskId: ${taskId ?? 'ALL'}, templateId: ${templateId}, range: ${startDate ?? '*'} → ${endDate ?? '*'}`);
   try {
     const template = await ReportTemplate.findById(templateId);
     if (!template) {
@@ -1552,12 +1585,81 @@ socket.on('get_report_compliance', async ({ taskId, templateId, startDate, endDa
       return;
     }
 
-    const query = { ...notDeleted(), status: 'approved', taskId, templateId };
+    // ── FIX 5 + FIX 11: who may read a consolidated report ────────────────
+    //
+    // Previously the taskId path had NO check at all: anyone who knew a task
+    // and template id got the approved rows. Now one gate covers both paths.
+    //
+    //   owner / admin      → always
+    //   any staff member   → when the template is public (isPublic)
+    //   task assignee      → their own task, public or not
+    //   everyone else      → denied
+    //
+    // taskId stays optional, and only for public templates: omitting it
+    // returns every approved row of the template across all its tasks.
+    const callerProfile = await BusinessProfile.findById(template.businessProfileId);
+    if (!callerProfile) {
+      socket.emit('tasker_error', { error: 'Business profile not found' });
+      return;
+    }
+
+    // ── FIX 8: any role counts as staff ────────────────────────────────────
+    // getUserRole returns owner / admin / editor / viewer — there is no
+    // 'member' role, so the previous check locked editors and viewers out
+    // of every shared table.
+    const callerRole = callerProfile.getUserRole(userId.toString());
+    const callerPrivileged = callerRole === 'owner' || callerRole === 'admin';
+
+    if (!callerRole) {
+      warn(`get_consolidated_report → caller ${userId} is not staff of profile ${template.businessProfileId}`);
+      socket.emit('tasker_error', { error: 'Access denied' });
+      return;
+    }
+
+    if (!taskId) {
+      if (!template.isPublic && !callerPrivileged) {
+        warn(`get_consolidated_report → taskId omitted on a private template — denied`);
+        socket.emit('tasker_error', { error: 'taskId is required for private templates' });
+        return;
+      }
+    } else if (!callerPrivileged && !template.isPublic) {
+      // Private template, ordinary staff: only the task's own assignees.
+      const scopedTask = await Task.findById(taskId).select('assignedTo');
+      const isAssignee = (scopedTask?.assignedTo || [])
+        .some(a => a.toString() === userId.toString());
+      if (!isAssignee) {
+        warn(`get_consolidated_report → ${userId} is neither privileged nor an assignee of task ${taskId} — denied`);
+        socket.emit('tasker_error', { error: 'Access denied' });
+        return;
+      }
+    }
+
+    debug(`get_consolidated_report → access granted (role: ${callerRole}, public: ${template.isPublic === true})`);
+
+    const query = { ...notDeleted(), status: 'approved', templateId };
+    if (taskId) query.taskId = taskId;   // scoped when provided
 
     if (startDate || endDate) {
       query.submissionDate = {};
       if (startDate) query.submissionDate.$gte = new Date(startDate);
       if (endDate)   query.submissionDate.$lte = new Date(endDate);
+    }
+
+    // ── FIX 12: clamp to the template's public window ─────────────────────
+    // Applies only to ordinary staff reading a shared template. Owners and
+    // admins are never clipped, and private templates are unaffected. A
+    // client-supplied start that is already inside the window wins, so the
+    // window can only ever narrow what comes back, never widen it.
+    if (!callerPrivileged && template.isPublic) {
+      const windowStart = publicWindowStart(template.publicWindow);
+      if (windowStart) {
+        query.submissionDate = query.submissionDate || {};
+        const requested = query.submissionDate.$gte;
+        query.submissionDate.$gte =
+          requested && requested > windowStart ? requested : windowStart;
+        debug(`get_consolidated_report → public window "${template.publicWindow}" `
+          + `clips reads to >= ${query.submissionDate.$gte.toISOString()}`);
+      }
     }
 
     const submissions = await ReportSubmission.find(query)
@@ -1569,7 +1671,12 @@ socket.on('get_report_compliance', async ({ taskId, templateId, startDate, endDa
 
     if (submissions.length === 0) {
       socket.emit('consolidated_report', {
-        success: true, taskId, templateId,
+        success: true,
+        // Empty string rather than null: ConsolidatedReport.fromJson reads
+      // this as a non-nullable String, and a template-wide report has no
+      // single task to name.
+      taskId: taskId ?? '',
+        templateId,
         template: formatReportTemplate(template),
         consolidatedRows: [],
         metadata: {
@@ -1617,10 +1724,10 @@ socket.on('get_report_compliance', async ({ taskId, templateId, startDate, endDa
       return a.rowId.localeCompare(b.rowId);
     });
 
-    ok(`get_consolidated_report → built ${consolidatedRows.length} rows from ${submissions.length} submission(s), ${contributors.size} contributor(s)`);
-
     socket.emit('consolidated_report', {
-      success: true, taskId, templateId,
+      success: true,
+      taskId: taskId ?? '',   // '' = whole template, no single task
+      templateId,
       template: formatReportTemplate(template),
       consolidatedRows,
       metadata: {
@@ -1737,16 +1844,11 @@ socket.on('delete_report_template', async ({ templateId, userId }) => {
       return;
     }
 
-    // Soft-delete to match the notDeleted() filter pattern used everywhere
     template.isDeleted = true;
     template.updatedAt = new Date();
     await template.save();
 
-    console.log('templated deleted succesfully');
-
     ok(`delete_report_template → ✅ soft-deleted template ${templateId}`);
-
-    const formatted = formatReportTemplate(template);
 
     socket.emit('report_template_deleted', { success: true, templateId });
 
@@ -1764,17 +1866,13 @@ socket.on('delete_report_template', async ({ templateId, userId }) => {
 // ==========================================
 // UPDATE CONSOLIDATED REPORT ROW (manual entry)
 // ==========================================
-socket.on('update_consolidated_report_row', async ({ submissionId, rowId, rowData, userId }) => {
-  log(`update_consolidated_report_row → userId: ${userId}, submissionId: ${submissionId}, rowId: ${rowId}`);
+socket.on('update_consolidated_report_row', async ({ submissionId, rowId, rowData, userId, allowApprovedEdit }) => {
+  // ── FIX 6: allowApprovedEdit param accepted (was silently dropped before) ─
+  log(`update_consolidated_report_row → userId: ${userId}, submissionId: ${submissionId}, rowId: ${rowId}, allowApprovedEdit: ${allowApprovedEdit ?? false}`);
   try {
     const submission = await ReportSubmission.findById(submissionId);
     if (!submission || submission.isDeleted) {
       socket.emit('tasker_error', { error: 'Row not found' });
-      return;
-    }
-    if (!submission.isManualEntry) {
-      warn(`update_consolidated_report_row → submission ${submissionId} is not a manual entry — refusing edit`);
-      socket.emit('tasker_error', { error: 'Only manually added rows can be edited' });
       return;
     }
 
@@ -1782,6 +1880,19 @@ socket.on('update_consolidated_report_row', async ({ submissionId, rowId, rowDat
     if (!profile || !(await isOwnerOrAdmin(profile, userId))) {
       socket.emit('tasker_error', { error: 'Only owner or admin can edit report rows' });
       return;
+    }
+
+    // ── FIX 6: allow edit of approved non-manual rows on public templates ──
+    if (!submission.isManualEntry) {
+      // Look up the template to decide whether the override is valid
+      const template = await ReportTemplate.findById(submission.templateId).select('isPublic');
+      const canOverride = allowApprovedEdit && template?.isPublic;
+      if (!canOverride) {
+        warn(`update_consolidated_report_row → submission ${submissionId} is not a manual entry and allowApprovedEdit not granted — refusing edit`);
+        socket.emit('tasker_error', { error: 'Only manually added rows can be edited' });
+        return;
+      }
+      log(`update_consolidated_report_row → approved-edit override granted for public template`);
     }
 
     const row = submission.rows.find(r => r.rowId === rowId);
@@ -1796,14 +1907,22 @@ socket.on('update_consolidated_report_row', async ({ submissionId, rowId, rowDat
 
     ok(`update_consolidated_report_row → ✅ updated row ${rowId} on submission ${submissionId}`);
 
-    socket.emit('consolidated_report_row_updated', {
+    const updatePayload = {
       success: true,
       taskId:      submission.taskId.toString(),
       templateId:  submission.templateId.toString(),
       submissionId,
       rowId,
       data: row.data,
-    });
+    };
+
+    socket.emit('consolidated_report_row_updated', updatePayload);
+
+    // ── FIX 10: other people reading the same shared table need the edit ───
+    const updProject = await Project.findById(submission.projectId);
+    if (updProject) {
+      await broadcastToProject(updProject, 'consolidated_report_row_updated', updatePayload);
+    }
   } catch (error) {
     err('update_consolidated_report_row failed:', error);
     socket.emit('tasker_error', { error: 'Failed to update report row', details: error.message });
@@ -1813,17 +1932,16 @@ socket.on('update_consolidated_report_row', async ({ submissionId, rowId, rowDat
 // ==========================================
 // DELETE CONSOLIDATED REPORT ROW (manual entry)
 // ==========================================
-socket.on('delete_consolidated_report_row', async ({ submissionId, userId }) => {
-  log(`delete_consolidated_report_row → userId: ${userId}, submissionId: ${submissionId}`);
+socket.on('delete_consolidated_report_row', async ({ submissionId, rowId, userId, allowApprovedEdit }) => {
+  // ── FIX 9: true row-level delete ──────────────────────────────────────────
+  // With a rowId the row is spliced out of the submission and the submission
+  // itself is soft-deleted only when that was its last row.  Without a rowId
+  // the old whole-submission behaviour applies (manual entries only).
+  log(`delete_consolidated_report_row → userId: ${userId}, submissionId: ${submissionId}, rowId: ${rowId ?? 'ALL'}, allowApprovedEdit: ${allowApprovedEdit ?? false}`);
   try {
     const submission = await ReportSubmission.findById(submissionId);
     if (!submission || submission.isDeleted) {
       socket.emit('tasker_error', { error: 'Row not found' });
-      return;
-    }
-    if (!submission.isManualEntry) {
-      warn(`delete_consolidated_report_row → submission ${submissionId} is not a manual entry — refusing delete`);
-      socket.emit('tasker_error', { error: 'Only manually added rows can be deleted' });
       return;
     }
 
@@ -1833,18 +1951,62 @@ socket.on('delete_consolidated_report_row', async ({ submissionId, userId }) => 
       return;
     }
 
-    submission.isDeleted = true;
+    // Employee-submitted rows may only be touched on a public template, and
+    // only when the client explicitly asked for the override.
+    if (!submission.isManualEntry) {
+      const template = await ReportTemplate.findById(submission.templateId).select('isPublic');
+      if (!(allowApprovedEdit && template?.isPublic)) {
+        warn(`delete_consolidated_report_row → submission ${submissionId} is not a manual entry and allowApprovedEdit not granted — refusing delete`);
+        socket.emit('tasker_error', { error: 'Only manually added rows can be deleted' });
+        return;
+      }
+      log(`delete_consolidated_report_row → approved-delete override granted for public template`);
+    }
+
+    let submissionDeleted = false;
+
+    if (rowId) {
+      const before = submission.rows.length;
+      submission.rows = submission.rows.filter(r => r.rowId !== rowId);
+
+      if (submission.rows.length === before) {
+        warn(`delete_consolidated_report_row → row ${rowId} not present on submission ${submissionId}`);
+        socket.emit('tasker_error', { error: 'Row not found in submission' });
+        return;
+      }
+
+      if (submission.rows.length === 0) {
+        submission.isDeleted = true;
+        submissionDeleted = true;
+        log(`delete_consolidated_report_row → last row removed, soft-deleting submission ${submissionId}`);
+      } else {
+        submission.markModified('rows');
+      }
+    } else {
+      submission.isDeleted = true;
+      submissionDeleted = true;
+    }
+
     submission.updatedAt = new Date();
     await submission.save();
 
-    ok(`delete_consolidated_report_row → ✅ soft-deleted manual submission ${submissionId}`);
+    ok(`delete_consolidated_report_row → ✅ ${rowId ? `removed row ${rowId}` : 'soft-deleted submission'} (submissionDeleted: ${submissionDeleted})`);
 
-    socket.emit('consolidated_report_row_deleted', {
+    const deletePayload = {
       success: true,
       taskId:     submission.taskId.toString(),
       templateId: submission.templateId.toString(),
       submissionId,
-    });
+      rowId: rowId ?? null,
+      submissionDeleted,
+    };
+
+    socket.emit('consolidated_report_row_deleted', deletePayload);
+
+    const delProject = await Project.findById(submission.projectId);
+    if (delProject) {
+      await broadcastToProject(delProject, 'consolidated_report_row_deleted', deletePayload);
+    }
   } catch (error) {
     err('delete_consolidated_report_row failed:', error);
     socket.emit('tasker_error', { error: 'Failed to delete report row', details: error.message });
@@ -1911,8 +2073,6 @@ socket.on('delete_consolidated_report_row', async ({ submissionId, userId }) => 
         },
       }));
 
-      ok(`get_project_consolidated_reports → grouped into ${consolidatedReports.length} report group(s)`);
-
       socket.emit('project_consolidated_reports_list', {
         success: true, projectId,
         reports: consolidatedReports,
@@ -1944,8 +2104,6 @@ socket.on('delete_consolidated_report_row', async ({ submissionId, userId }) => 
         if (startDate) query.submissionDate.$gte = new Date(startDate);
         if (endDate)   query.submissionDate.$lte = new Date(endDate);
       }
-
-      debug(`export_report_submissions → query:`, JSON.stringify(query));
 
       const submissions = await ReportSubmission.find(query)
         .populate('submittedBy', 'name email')

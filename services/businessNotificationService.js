@@ -207,4 +207,74 @@ async function notifyUser(userId, {
   }
 }
 
-module.exports = { notifyProfileAdmins, notifyUser };
+// ─── notifyFlagMessage ────────────────────────────────────────────────────────
+// A new reply in a row-flag thread, delivered to everyone on the thread.
+//
+// This is the durable half of flag-message delivery. The socket fan-out in
+// socket/events/rowFlagEvents.js drives the live forum badge
+// (RowFlagProvider.totalUnread) but silently drops anyone with no open
+// socket; notifyUser persists a SystemNotification and falls back to FCM, so
+// an offline member still gets a push and finds the reply in the bell.
+//
+// Recipients are resolved by the caller (it already holds the flag), so this
+// service stays free of RowFlag model knowledge.
+//
+// type is 'alert' rather than notifyUser's 'info' default on purpose: the
+// Flutter SystemNotification._parseType switch has no 'info' case and would
+// silently fall through to featureAnnouncement.
+async function notifyFlagMessage({
+  recipientIds  = [],
+  flagId,
+  messageId     = null,
+  senderId      = null,
+  senderName    = 'Someone',
+  contextHeader = '',
+  preview       = '',
+  imageCount    = 0,
+  businessProfileId = null,
+}) {
+  if (!flagId || recipientIds.length === 0) return;
+
+  const header = (contextHeader || '').trim();
+  const text   = (preview || '').trim();
+
+  const title = header
+    ? `💬 ${senderName} · ${header}`
+    : `💬 New reply from ${senderName}`;
+
+  const body = text.length > 0
+    ? (text.length > 140 ? `${text.slice(0, 139)}…` : text)
+    : imageCount > 1
+      ? `Sent ${imageCount} images.`
+      : imageCount === 1
+        ? 'Sent an image.'
+        : 'Sent a message.';
+
+  console.log(`[businessNotif] 💬 notifyFlagMessage — flag ${flagId} → ${recipientIds.length} recipient(s)`);
+
+  await Promise.allSettled(recipientIds.map(uid =>
+    notifyUser(uid, {
+      title,
+      body,
+      type:     'alert',
+      priority: 'normal',
+      persist:  true,
+      businessProfileId,
+      metadata: {
+        event:     'flag_message',
+        rowFlagId: flagId.toString(),
+        messageId: messageId ? messageId.toString() : '',
+        senderId:  senderId  ? senderId.toString()  : '',
+      },
+      actions: [
+        {
+          label:     'Open thread',
+          deepLink:  `/flags/${flagId}`,
+          isPrimary: true,
+        },
+      ],
+    })
+  ));
+}
+
+module.exports = { notifyProfileAdmins, notifyUser, notifyFlagMessage };
