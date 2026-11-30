@@ -17,6 +17,9 @@ const emailService = require('./services/emailService.js');
 const agentsRouter = require('./routes/manereja/agents');
 
 
+const rowCommentRoutes = require('./routes/manereja/rowComment');   
+
+
 
 const syncRoutes = require("./routes/manereja/sync-routes.js");
 const profileRoutes = require("./routes/manereja/profile-routes");
@@ -169,6 +172,7 @@ app.use('/emails', emailRoutes);
 app.use('/api/system-notifications', systemNotificationRoutes);
 
 app.use('/api/row-flags', rowFlagRoutes);
+app.use('/api/row-comments', rowCommentRoutes); 
 app.use('/api/pipelines', pipelineReports);
 
 app.use('/api/emails',authEmailRoutes);

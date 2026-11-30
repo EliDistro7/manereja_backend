@@ -41,7 +41,6 @@ router.use(authenticateToken);
 // Frontend calls: GET/PUT /profiles/:profileId/pipeline-stages
 router.get('/profiles/:profileId/pipeline-stages',  getPipelineStagesForProfile);
 router.put('/profiles/:profileId/pipeline-stages',  updatePipelineStagesForProfile);
-
 // ── Pipeline templates (profile-scoped) ───────────────────────────────────────
 // Frontend calls: GET/POST /profiles/:profileId/pipeline-templates
 //                 PATCH/DELETE /profiles/:profileId/pipeline-templates/:templateId

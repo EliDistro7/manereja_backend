@@ -202,7 +202,7 @@ router.patch('/fcm-token', authenticateToken, async (req, res) => {
 
 // Protected routes (authentication required)
 router.get('/me', authenticateToken, userController.getCurrentUser);
-router.put('/profile', authenticateToken, updateProfileValidation, userController.updateProfile);
+router.patch('/profile', authenticateToken, updateProfileValidation, userController.updateProfile);
 router.put('/change-password', authenticateToken, changePasswordValidation, userController.changePassword);
 router.post('/signout', authenticateToken, userController.signOut);
 router.delete('/account', authenticateToken, userController.deleteAccount);
