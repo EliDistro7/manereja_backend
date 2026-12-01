@@ -29,7 +29,7 @@
 
 const mongoose         = require('mongoose');
 const RowComment       = require('../../models/manereja/RowComment');
-const RowCommentRead   = require('../../models/manereja/RowCommentRead');
+const RowCommentRead   = require('../../models/manereja/rowCommentRead');
 const ReportTemplate   = require('../../models/manereja/report-template.js');
 const ReportSubmission = require('../../models/manereja/report-submission');
 const BusinessProfile  = require('../../models/manereja/business-profile');
